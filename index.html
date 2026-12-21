@@ -647,7 +647,31 @@ function escapeHtml(v) {
 let lastSkippedRows = 0;   // 2026-11-13: rows dropped for having fewer columns than the header
 
 function parseCSV(text) {
-  const lines = text.trim().split('\n');
+  // 2026-12-21 P1-d 修复：先按「引号状态」切逻辑行，引号内的 \n / \r\n 不切分。
+  // 旧版 text.split('\n') 会把 AWS CUR 描述字段中含换行的记录拆成两半，两半都因
+  // 列数不足被丢弃 —— 该笔费用静默漏算，界面只提示 skipped rows，用户不知漏了钱。
+  const src = text.trim();
+  const lines = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '"') {
+      if (inQuotes && i + 1 < src.length && src[i + 1] === '"') {
+        cur += '""'; i++; continue;   // "" 是转义引号，不切换引号状态
+      }
+      inQuotes = !inQuotes;
+      cur += ch;
+    } else if (!inQuotes && ch === '\r' && i + 1 < src.length && src[i + 1] === '\n') {
+      continue;                       // CRLF 的 CR 交给 LF 处理，字段尾部不留 \r
+    } else if (!inQuotes && ch === '\n') {
+      lines.push(cur); cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length) lines.push(cur);
+
   lastSkippedRows = 0;
   if (lines.length < 2) return [];
 
@@ -884,6 +908,13 @@ function analyzeWaste(rows) {
     const ck = ensureCurrency(cls.currency);
     currencyTotals[ck].gross += cost;
     if (cls.currency) detectedCurrencies.add(cls.currency);
+
+    // 2026-12-21 P0-1 修复：无 LineItemType 列的简化账单中，负数行可能未被
+    // classifyRow 归为 refund/credit（按 12/15 拍板只认 service 精确值）。
+    // 若放行，负数会生成 wastedAmount<0 的 finding，抵消真实浪费额，界面
+    // totalWaste 虚低（实测 10 → 0）。负数金额已计入 gross/净支出，rowDetails
+    // 也保留供人工核查；此处只禁止其生成浪费发现，不推翻既有分类规则。
+    if (cost < 0) continue;
 
     // --- Pattern 1: Zombie resources ---
     if (isZombieResource(service, usage, resource, desc)) {
@@ -1224,9 +1255,19 @@ function isStaleSnapshot(service, desc, usage) {
 }
 
 function isUnusedIP(service, desc, usage) {
-  const combined = (service + ' ' + desc + ' ' + usage).toLowerCase();
-  return combined.includes('elastic') && combined.includes('ip') ||
-         combined.includes('eip') || combined.includes('address');
+  // 2026-12-21 P1-c 修复：旧版 includes('address') 无任何服务类型约束，
+  // 把 Route53 domain address / VPC secondary address / ELB address allocation /
+  // S3 website endpoint address 等正常收费误判为闲置 IP，虚增 totalWaste。
+  // 收紧为：仅 EC2 服务 + 明确的未绑定 EIP 语义。宁可漏报，不可虚高。
+  const svc = String(service || '').toLowerCase();
+  const combined = (String(desc || '') + ' ' + String(usage || '')).toLowerCase();
+  const isEc2 = svc.indexOf('ec2') !== -1 || svc.indexOf('elastic compute') !== -1;
+  if (!isEc2) return false;
+  return combined.indexOf('elastic ip') !== -1 ||
+         combined.indexOf('eip') !== -1 ||
+         combined.indexOf('unassociated') !== -1 ||
+         combined.indexOf('not associated') !== -1 ||
+         (combined.indexOf('unattached') !== -1 && combined.indexOf('ip') !== -1);
 }
 
 function isStorageTierIssue(service, usage, desc, cost) {
@@ -1341,9 +1382,9 @@ function renderResults(analysis) {
         <div class="finding-item">
           <div class="severity ${severityClass}" style="background:${severityColors[f.severity]}"></div>
           <div class="finding-detail">
-            <div class="finding-title">${f.title}</div>
-            <div class="finding-desc">${f.description}</div>
-            <div class="finding-desc" style="margin-top:4px;color:var(--green);">Suggestion: ${f.savingsTip}</div>
+            <div class="finding-title">${escapeHtml(f.title)}</div>
+            <div class="finding-desc">${escapeHtml(f.description)}</div>
+            <div class="finding-desc" style="margin-top:4px;color:var(--green);">Suggestion: ${escapeHtml(f.savingsTip)}</div>
           </div>
           <div class="finding-amount">${mixed ? (currencyLabel(f.currency) || '') : cs}${f.wastedAmount.toFixed(2)}/mo</div>
         </div>

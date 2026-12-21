@@ -308,8 +308,10 @@ footer a { color: var(--text-muted); text-decoration: underline; }
 const TRACK_ENDPOINT = 'https://cloudsaver-track.malinono1015.workers.dev/track';
 const QS = new URLSearchParams(location.search);
 const IS_TEST = QS.get('test') === '1';
-// 2026-11-13: index.html CTA forms return with ?src=paid, this page's own form
-// returns with ?paid=1. Accept both, and never let "paid" leak in as a traffic source.
+// 2026-12-21 P1-b 修复：URL 参数不是收款凭证。
+// ?paid=1 / ?src=paid 只表示"从支付流程回跳"，不代表钱已到账 —— 地址栏随便
+// 输入就能伪造。唯一的付费真相源是 PayPal 后台真实出现的 $19 交易。
+// 保留该变量仅用于标记"回跳待确认"，绝不发名为 paid 的付费事件。
 const RETURNED_FROM_PAYMENT = QS.get('paid') === '1' || QS.get('src') === 'paid';
 const RAW_SRC = QS.get('src');
 const PAGE_SRC = (RAW_SRC && RAW_SRC !== 'paid') ? RAW_SRC : 'direct';
@@ -322,10 +324,14 @@ function track(event, meta) {
   } catch (e) {}
 }
 track('pro_audit_view');
-// Payment confirmation beacon: PayPal NCP returns here after payment.
-// Runtime return flow is still unverified (needs a real end-to-end payment).
+// 2026-12-21 P1-b：回跳 = 待确认状态，不是已付款。
+// 旧版 track('paid') 把 ?src=paid（首页 CTA，访客尚未付款）和 ?paid=1
+// 都记成"付费"，踩了"付费唯一真相源=PayPal 后台"的红线。
+// 现在只发明确的"回跳待确认"信号；真实付款只在 PayPal 后台核对。
+// 注意：本页成功 banner 文案已声明 "will be verified separately" /
+// "once payment is confirmed"，不宣称已到账，保持不变。
 if (RETURNED_FROM_PAYMENT) {
-  track('paid', { src: 'ncp' });
+  track('pro_audit_return_pending', { src: 'ncp' });
 }
 // 2026-11-20: show success banner only on a real PayPal return (?paid=1).
 // Do NOT reuse RETURNED_FROM_PAYMENT here — it also matches ?src=paid from
