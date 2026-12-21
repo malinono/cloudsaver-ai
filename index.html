@@ -639,6 +639,11 @@ async function processFile(file) {
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 // ========== CSV PARSER ==========
+// 2026-12-14 P0-4: escape raw CSV values before injecting into rendered HTML.
+function escapeHtml(v) {
+  return String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 let lastSkippedRows = 0;   // 2026-11-13: rows dropped for having fewer columns than the header
 
 function parseCSV(text) {
@@ -691,6 +696,127 @@ function parseCSVLine(line) {
   return result;
 }
 
+// ========== ROW CLASSIFICATION (P0-4 / P0-5) ==========
+// Every data row is put in exactly one bucket: included, refund, pending, excluded.
+// Nothing is silently dropped — the original row and a reason are retained.
+// 2026-12-14
+function classifyRow(row, colMap) {
+  const rawCost = row[colMap.cost] || row[colMap.cost2] || '';
+  const raw = String(rawCost).trim();
+  const combined = Object.values(row).join(' ').toLowerCase();
+  const service = (row[colMap.service] || row[colMap.service2] || '').trim();
+  const explicitCode = colMap.currency ? row[colMap.currency] : '';
+  const cur = analyzeCurrency(rawCost, explicitCode);
+  const currency = cur.code;
+  // 第三轮：所有返回都带币种诊断字段，供 rowDetails 展示/排查。
+  const diag = {
+    currency: currency || null,
+    explicitCurrency: cur.explicitRaw || null,
+    symbolCurrency: cur.symbolCode || null,
+    currencyConflict: cur.conflict,
+    currencyIssue: cur.invalid || cur.conflict,
+    warningReason: cur.warningReason || null
+  };
+
+  // Empty / unparseable amount -> excluded (not counted, but reported)
+  if (!raw) return Object.assign({ category: 'excluded', reason: 'empty amount', raw: rawCost }, diag);
+  const parsed = parseAmount(raw);
+  if (parsed === 0 && !/^[-+]?[$€¥£]?\s*0([.,]0+)?$/.test(raw)) {
+    return Object.assign({ category: 'excluded', reason: 'amount not recognized', raw: rawCost }, diag);
+  }
+
+  // 第三轮：无效币种代码（XXX/ABC/123…有值但不合法）→ pending，不默认 USD、不合并进已识别币种
+  if (cur.invalid) {
+    return Object.assign({ category: 'pending', reason: cur.warningReason, raw: rawCost, amount: parsed }, diag);
+  }
+  // 第三轮：币种列与金额明确冲突 → pending，保留币种列解析结果用于诊断，不进入汇总
+  if (cur.conflict) {
+    return Object.assign({ category: 'pending', reason: cur.warningReason, raw: rawCost, amount: parsed }, diag);
+  }
+
+  // Currency ambiguity -> pending. Bare "$" has no reliable basis; JPY? is JPY/CNY ambiguous.
+  if (currency === 'USD?' || currency === 'JPY?') {
+    return Object.assign({ category: 'pending', reason: currency === 'USD?' ? 'bare $ with no confirmed currency — verify manually' : 'ambiguous currency (JPY or CNY) — verify manually', raw: rawCost, amount: parsed }, diag);
+  }
+
+  // 2026-12-15 第五轮（小P复核拍板）：LineItemType 归一化后精确匹配。
+  // 有该列时：空值/未知类型一律 Pending，绝不从描述字段补判，也不自动映射成退款或抵扣。
+  // 无该列时：才用旧格式兼容规则，且只认服务名精确值，不依赖可变的 LineItemDescription。
+  const hasLitColumn = !!colMap.lineItemType;
+  const litRaw = hasLitColumn ? String(row[colMap.lineItemType] || '').trim() : '';
+  const lit = litRaw.toLowerCase();
+  const AWS_KNOWN_LINE_ITEM_TYPES = [
+    'credit', 'refund', 'discount', 'usage', 'tax', 'rifee',
+    'bundleddiscount', 'flatratesubscription', 'savingsplancoveredusage',
+    'savingsplannegation', 'savingsplanrecurringfee', 'savingsplanupfrontfee'
+  ];
+  const litIsUnknown = !!lit && AWS_KNOWN_LINE_ITEM_TYPES.indexOf(lit) === -1;
+  const svcNorm = String(service).trim().toLowerCase();
+  const compatCredit = !hasLitColumn && (svcNorm === 'credit' || svcNorm === 'aws credit');
+  const compatRefund = !hasLitColumn && svcNorm === 'refund';
+  const compatReversal = !hasLitColumn && svcNorm === 'reversal';
+  const isCredit = hasLitColumn ? lit === 'credit' : compatCredit;
+  const isRefund = hasLitColumn ? lit === 'refund' : compatRefund;
+
+  // 有 LineItemType 列但值为空，或值不在 AWS 官方标准类型内 → 未知类型待核。
+  if (hasLitColumn && (!lit || litIsUnknown)) {
+    return Object.assign({
+      category: 'pending', reasonCode: 'unknown_line_item_type',
+      reason: 'Unknown line item type (for example Reversal) — not mapped to refund or credit; verify manually',
+      raw: rawCost, amount: parsed
+    }, diag);
+  }
+  if (compatReversal) {
+    return Object.assign({
+      category: 'pending', reasonCode: 'unknown_line_item_type',
+      reason: 'Reversal line — not mapped to refund or credit; verify manually',
+      raw: rawCost, amount: parsed
+    }, diag);
+  }
+  if (isCredit && isRefund) {
+    return Object.assign({ category: 'pending', reasonCode: 'ambiguous_credit_refund', reason: 'both credit and refund signals — cannot tell which', raw: rawCost, amount: parsed }, diag);
+  }
+  if (isCredit) {
+    return Object.assign({ category: 'credit', reason: lit === 'credit' ? 'AWS LineItemType=Credit (account credit)' : 'account credit (not a cash refund)', raw: rawCost, amount: parsed }, diag);
+  }
+  if (isRefund) {
+    // AWS Refund 应为负数。正数 Refund 待核，不自动取绝对值/翻转符号。
+    if (parsed > 0) {
+      return Object.assign({ category: 'pending', reasonCode: 'positive_refund_amount', reason: 'Positive refund amount — AWS refunds are negative; verify sign', raw: rawCost, amount: parsed }, diag);
+    }
+    return Object.assign({ category: 'refund', reason: lit === 'refund' ? 'AWS LineItemType=Refund' : 'refund line (legacy bill without LineItemType)', raw: rawCost, amount: parsed }, diag);
+  }
+
+  // 第五轮：取消 parsed<0 → refund 兜底。标准类型负数保留原始符号进入正常行。
+  // SavingsPlanCoveredUsage 出现负数为异常 → 待核，不自动称为退款。
+  if (lit === 'savingsplancoveredusage' && parsed < 0) {
+    return Object.assign({ category: 'pending', reasonCode: 'negative_covered_usage_amount', reason: 'Negative SavingsPlanCoveredUsage amount — verify before treating as a refund', raw: rawCost, amount: parsed }, diag);
+  }
+  let includedReason = 'standard charge';
+  if (lit === 'savingsplannegation' && parsed < 0) {
+    includedReason = 'AWS Savings Plan offset — original sign kept in gross spend, not a cash refund';
+  } else if (lit === 'discount' && parsed < 0) {
+    includedReason = 'AWS discount line item — original sign kept in gross spend, not a refund';
+  }
+
+  // Marketplace / other special line items we do not fully support -> pending
+  if (/marketplace/.test(combined)) {
+    return Object.assign({ category: 'pending', reason: 'marketplace line — not fully supported', raw: rawCost, amount: parsed }, diag);
+  }
+
+  // Accounting-style parentheses "(12.34)" = negative, but parseAmount returns 0 -> pending
+  if (/^\(.*\)$/.test(raw)) {
+    return Object.assign({ category: 'pending', reason: 'parenthesized amount — verify sign', raw: rawCost, amount: parsed }, diag);
+  }
+
+  // Multiple dots / ambiguous -> pending
+  if ((raw.match(/\./g) || []).length > 1) {
+    return Object.assign({ category: 'pending', reason: 'ambiguous amount format', raw: rawCost, amount: parsed }, diag);
+  }
+
+  return Object.assign({ category: 'included', reason: includedReason, raw: rawCost, amount: parsed }, diag);
+}
+
 // ========== WASTE DETECTION ENGINE ==========
 function analyzeWaste(rows) {
   // Map column names (AWS CUR has many aliases)
@@ -698,28 +824,77 @@ function analyzeWaste(rows) {
 
   const findings = [];
   const services = {};
+  // P0-5: per-row accounting. Kept in-memory only; never leaves the browser.
+  // 2026-12-15 第二轮：新增 credit 分类（账户抵扣，非现金退款）
+  const rowStats = { included: 0, refund: 0, credit: 0, pending: 0, excluded: 0 };
+  const rowDetails = []; // {category, reason, raw, service, currency}
+  let refundTotal = 0;
+  let creditTotal = 0; // 账户抵扣，按减项计入净支出；原始符号保留在 rowDetails.raw
+  let currencyPendingCount = 0; // 第三轮：币种无效/冲突导致的待核行数（不进任何币种汇总）
+  // 2026-12-15 补充（小P审核要求）：按币种分别汇总，绝不跨币种相加。
+  // currencyTotals[code] = { gross, refund, credit, net }；UNSPECIFIED 表示无符号（默认单一币种）
+  const currencyTotals = {};
+  const detectedCurrencies = new Set();
+  const ensureCurrency = (code) => {
+    const key = code || 'UNSPECIFIED';
+    if (!currencyTotals[key]) currencyTotals[key] = { gross: 0, refund: 0, credit: 0, net: 0 };
+    return key;
+  };
 
   for (const row of rows) {
-    const cost = parseAmount(row[colMap.cost] || row[colMap.cost2] || '0');
+    const cls = classifyRow(row, colMap);
+    rowStats[cls.category]++;
     const service = (row[colMap.service] || row[colMap.service2] || 'Unknown').trim();
+    if (cls.currencyIssue) currencyPendingCount++;
+    rowDetails.push({
+      category: cls.category, reason: cls.reason, reasonCode: cls.reasonCode || null, raw: cls.raw, service: service,
+      currency: cls.currency || null,
+      explicitCurrency: cls.explicitCurrency || null,
+      symbolCurrency: cls.symbolCurrency || null,
+      currencyConflict: !!cls.currencyConflict,
+      warningReason: cls.warningReason || null
+    });
+
+    // Only fully included rows feed findings / service totals.
+    if (cls.category !== 'included') {
+      // 第三轮：pending/excluded 行绝不建立币种汇总项（无效币种不合并进任何已识别币种）。
+      if (cls.category === 'refund' || cls.category === 'credit') {
+      const k = ensureCurrency(cls.currency);
+      if (cls.category === 'refund') {
+        refundTotal += (cls.amount || 0);
+        currencyTotals[k].refund += (cls.amount || 0);
+      } else if (cls.category === 'credit') {
+        // Credit = account credit, NOT a cash refund. 老陈 15:46 拍板算净支出减项。
+        // 保留原始符号（raw / amount 原样），汇总一律按减项：abs(amount) 从毛支出扣掉。
+        creditTotal += Math.abs(cls.amount || 0);
+        currencyTotals[k].credit += Math.abs(cls.amount || 0);
+      }
+      }
+      continue;
+    }
+    const cost = cls.amount;
+    const rowSym = currencyLabel(cls.currency) || '$';
     const usage = (row[colMap.usage] || row[colMap.usage2] || '').trim();
     const resource = (row[colMap.resource] || row[colMap.resource2] || '').trim();
     const desc = (row[colMap.desc] || row[colMap.desc2] || '').trim();
 
-    if (cost <= 0) continue;
-
-    // Track service totals
+    // Track service totals (legacy single-currency view)
     services[service] = (services[service] || 0) + cost;
+    // Track per-currency totals
+    const ck = ensureCurrency(cls.currency);
+    currencyTotals[ck].gross += cost;
+    if (cls.currency) detectedCurrencies.add(cls.currency);
 
     // --- Pattern 1: Zombie resources ---
     if (isZombieResource(service, usage, resource, desc)) {
       findings.push({
         type: 'zombie',
+        currency: cls.currency || 'USD',
         severity: 'high',
         title: 'Possible Unattached Resource',
         description: `${service}: ${resource || desc || 'Unattached resource'} appears in the bill with no associated activity in the CSV. Possible leftover after a migration or project closure — verify in the console before releasing.`,
         wastedAmount: cost,
-        savingsTip: `Verify in the AWS console before releasing. If confirmed unused, releasing could save $${cost.toFixed(2)}/mo.`
+        savingsTip: `Verify in the AWS console before releasing. If confirmed unused, releasing could save ${rowSym}${cost.toFixed(2)}/mo.`
       });
     }
 
@@ -727,6 +902,7 @@ function analyzeWaste(rows) {
     else if (isOverProvisioned(service, usage, desc, cost)) {
       findings.push({
         type: 'overprov',
+        currency: cls.currency || 'USD',
         severity: 'low',
         title: 'Large Instance — Verify Utilization',
         description: `${service} ${resource || desc}: ${usage}. Large instance type detected. Cloud Saver can't see actual CPU/utilization from the bill alone — confirm it's fully used before considering rightsizing.`,
@@ -739,11 +915,12 @@ function analyzeWaste(rows) {
     else if (isIdleLoadBalancer(service, usage, desc)) {
       findings.push({
         type: 'idle-lb',
+        currency: cls.currency || 'USD',
         severity: 'medium',
         title: 'Low-Traffic Load Balancer',
         description: `${service} ${resource || desc}: Minimal traffic detected. You're paying base hourly rate with near-zero data processed.`,
         wastedAmount: Math.round(cost * 0.8 * 100) / 100,
-        savingsTip: `Verify traffic in the AWS console. If confirmed near-zero, removing could save ~$${(cost * 0.8).toFixed(2)}/mo.`
+        savingsTip: `Verify traffic in the AWS console. If confirmed near-zero, removing could save ~${rowSym}${(cost * 0.8).toFixed(2)}/mo.`
       });
     }
 
@@ -751,11 +928,12 @@ function analyzeWaste(rows) {
     else if (isStaleSnapshot(service, desc, usage)) {
       findings.push({
         type: 'snapshot',
+        currency: cls.currency || 'USD',
         severity: 'medium',
         title: 'Old Snapshots — Verify Before Deleting',
         description: `${service}: ${desc || usage}. EBS snapshots without associated active instances — confirm against your retention policy before deleting.`,
         wastedAmount: cost,
-        savingsTip: `Confirm against your backup/retention policy before deleting. If safe to remove, could save $${cost.toFixed(2)}/mo.`
+        savingsTip: `Review against your backup/retention policy before any action. This line item is ${rowSym}${cost.toFixed(2)}/mo; whether it can be removed needs console evidence.`
       });
     }
 
@@ -763,11 +941,12 @@ function analyzeWaste(rows) {
     else if (isUnusedIP(service, desc, usage)) {
       findings.push({
         type: 'ip',
+        currency: cls.currency || 'USD',
         severity: 'low',
         title: 'Unattached Elastic IP',
         description: `${service}: ${desc || usage}. Elastic IP not associated with any running instance, but you're being charged.`,
         wastedAmount: cost,
-        savingsTip: `Verify it's not needed, then release. AWS charges for unassociated EIPs — releasing could save $${cost.toFixed(2)}/mo.`
+        savingsTip: `Verify it's not needed, then release. AWS charges for unassociated EIPs — releasing could save ${rowSym}${cost.toFixed(2)}/mo.`
       });
     }
 
@@ -775,6 +954,7 @@ function analyzeWaste(rows) {
     else if (isStorageTierIssue(service, usage, desc, cost)) {
       findings.push({
         type: 'storage',
+        currency: cls.currency || 'USD',
         severity: 'low',
         title: 'Standard-Tier Storage — Verify Access',
         description: `${service}: ${desc || usage}. Standard-tier storage over $10/mo. Cloud Saver can't see access frequency from the bill alone — confirm whether it's infrequently accessed before moving to IA/Glacier.`,
@@ -798,18 +978,53 @@ function analyzeWaste(rows) {
   const overprovWaste = findings.filter(f => f.type === 'overprov').reduce((s, f) => s + f.wastedAmount, 0);
   const otherWaste = totalWaste - zombieWaste - overprovWaste;
 
+  // 2026-12-15 补充（小P审核要求）：按币种分别汇总 + 混合币种拦截。
+  // 单一币种（含 UNSPECIFIED）保持原有单一数字；出现≥2 种明确币种时，
+  // 不再给出跨币种相加的总数（那会误导），改为逐币种展示并标"needs review"。
+  // 第四轮（小P复核拍板 A）：混合判定按"实际汇总桶数"——UNSPECIFIED 桶与明确币种并存也算混合，
+  // 页面改走 breakdown，不再显示跨币种相加的单一总数。原 detectedCurrencies.size>1 漏掉 UNSPECIFIED 桶。
+  const mixedCurrency = Object.keys(currencyTotals).length > 1;
+  const r2 = n => Math.round(n * 100) / 100;
+  const currencySummary = Object.keys(currencyTotals).map(code => ({
+    currency: code,
+    gross: r2(currencyTotals[code].gross),
+    refund: r2(currencyTotals[code].refund),
+    credit: r2(currencyTotals[code].credit),
+    net: r2(currencyTotals[code].gross + currencyTotals[code].refund - currencyTotals[code].credit)
+  }));
+  const grossAll = Object.values(services).reduce((s, v) => s + v, 0);
+  const singleCurrency = detectedCurrencies.size === 1 ? [...detectedCurrencies][0] : null;
+
   return {
-    totalWaste: Math.round(totalWaste * 100) / 100,
-    yearlyWaste: Math.round(totalWaste * 12 * 100) / 100,
+    totalWaste: r2(totalWaste),
+    yearlyWaste: r2(totalWaste * 12),
     zombieCount: findings.filter(f => f.type === 'zombie').length,
     overprovCount: findings.filter(f => f.type === 'overprov').length,
     otherCount: findings.filter(f => !['zombie', 'overprov'].includes(f.type)).length,
-    zombieWaste: Math.round(zombieWaste * 100) / 100,
-    overprovWaste: Math.round(overprovWaste * 100) / 100,
-    otherWaste: Math.round(otherWaste * 100) / 100,
-    findings: findings.slice(0, 10),
+    zombieWaste: r2(zombieWaste),
+    overprovWaste: r2(overprovWaste),
+    otherWaste: r2(otherWaste),
+    // P0-3: return ALL findings — no silent slice(0,10) truncation.
+    findings: findings,
     totalFindingCount: findings.length,
-    totalSpend: Math.round(Object.values(services).reduce((s, v) => s + v, 0) * 100) / 100
+    // P0-1/P0-5: net spend = 毛支出 − 退款 − 账户抵扣(credit)。
+    // refundTotal 保留原始符号（负数）；creditTotal 是绝对抵扣额，从净支出扣减。
+    // mixedCurrency 时这两个字段仅代表 UNSPECIFIED/首币种口径，页面改用 currencySummary 展示。
+    // 第五轮小P要求：混合币种时不生成任何可用于页面/分享/报告的跨币种单一总支出。
+    totalSpend: mixedCurrency ? null : r2(grossAll + refundTotal - creditTotal),
+    grossSpend: r2(grossAll),
+    refundTotal: r2(refundTotal),
+    creditTotal: r2(creditTotal),
+    // 2026-12-15：多币种分别汇总
+    currencySummary: currencySummary,
+    detectedCurrencies: [...detectedCurrencies],
+    singleCurrency: singleCurrency,
+    mixedCurrency: mixedCurrency,
+    // P0-5: row-level accounting for the "what happened to my rows" disclosure.
+    rowStats: rowStats,
+    rowDetails: rowDetails,
+    hasPending: rowStats.pending > 0,
+    currencyPendingCount: currencyPendingCount
   };
 }
 
@@ -829,6 +1044,12 @@ function detectColumns(firstRow) {
       if (!cols.cost) cols.cost = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
       else if (!cols.cost2) cols.cost2 = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
     }
+    // 2026-12-15 第三轮：LineItemType 是 AWS CUR 明确的行性质列（Usage/Credit/Refund/Tax）。
+    // 必须从 service 匹配里排除，否则 LineItem/LineItemType 会被误当服务列。
+    if (k.includes('lineitemtype') || k === 'line_item_type' || k === 'lineitemtype') {
+      cols.lineItemType = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
+      continue;
+    }
     if (k.includes('product') || k.includes('service') || k.includes('lineitem')) {
       if (!cols.service) cols.service = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
       else if (!cols.service2) cols.service2 = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
@@ -845,6 +1066,10 @@ function detectColumns(firstRow) {
       if (!cols.desc) cols.desc = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
       else if (!cols.desc2) cols.desc2 = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
     }
+    // 2026-12-15 补充（小P第二轮）：独立币种列（AWS CUR 的 LineItem/CurrencyCode 等）
+    if (k.includes('currency')) {
+      if (!cols.currency) cols.currency = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
+    }
   }
 
   // Fallbacks
@@ -858,11 +1083,111 @@ function detectColumns(firstRow) {
   return cols;
 }
 
+// 2026-12-14 P0-1: refund/credit rows carry a negative sign in AWS billing CSV.
+// Math.abs() used to flip them into positive NEW cost. Keep the sign so refunds
+// can be classified and subtracted rather than added.
+// Handles: 12.34 / -12.34 / 0 / $12.34 / €12.34 / ¥12.34 / 1,234.56 / -$1,234.56
+// Unsupported strings (N/A, accounting-style "(12.34)") return 0 and are flagged by classifyRow.
 function parseAmount(val) {
-  if (!val) return 0;
-  const cleaned = String(val).replace(/[^0-9.\-]/g, '');
+  if (val === null || val === undefined) return 0;
+  const s = String(val).trim();
+  if (!s) return 0;
+  const cleaned = s.replace(/[^0-9.\-]/g, '');
+  // Guard against malformed strings that collapse to a bare sign or multiple dots.
+  if (cleaned === '' || cleaned === '-' || cleaned === '.' || cleaned === '-.') return 0;
   const num = parseFloat(cleaned);
-  return isNaN(num) ? 0 : Math.abs(num);
+  return isNaN(num) ? 0 : num;
+}
+
+// 2026-12-15 补充（小P审核要求）：币种检测 + 分别汇总。
+// 规则：不同币种分别汇总，绝不跨币种相加；混合币种或歧义符号标待核并拦截总计。
+// 2026-12-15 第二轮修订（小P）：US$→USD；C$→CAD；A$→AUD；单独 $ 无可靠依据时标待核；
+//   明确币种代码（独立 CurrencyCode 列）优先于任何货币符号；不能把所有 $ 都判成 USD。
+function detectCurrency(raw, explicitCode) {
+  const s = String(raw == null ? '' : raw);
+
+  // 1. 显式币种代码优先（独立列，如 AWS CUR 的 LineItem/CurrencyCode）
+  const code = String(explicitCode == null ? '' : explicitCode).trim().toUpperCase();
+  if (/^(USD|CAD|AUD|EUR|GBP|JPY|CNY|CHF|SEK|NOK|DKK|NZD|INR|BRL|MXN)$/.test(code)) {
+    return code === 'CNY' ? 'CNY' : code;
+  }
+
+  // 2. 带前缀的 $ 变体（先长后短，避免 C$/A$ 被单独 $ 抢先）
+  if (/\bUS\$/i.test(s)) return 'USD';
+  if (/\bCA\$/i.test(s) || /\bC\$/i.test(s)) return 'CAD';
+  if (/\bA\$/i.test(s)) return 'AUD';
+  // 明确 ISO 代码出现在金额串里，也优先于单独符号
+  const isoInText = s.match(/\b(USD|CAD|AUD|EUR|GBP|JPY|CNY)\b/i);
+  if (isoInText) return isoInText[1].toUpperCase();
+
+  // 3. 单独 $ —— 无可核对依据时标待核，不自动判 USD
+  if (s.indexOf('$') !== -1) return 'USD?';
+
+  // 4. 其他明确符号
+  if (s.indexOf('\u20AC') !== -1) return 'EUR';   // €
+  if (s.indexOf('\u00A3') !== -1) return 'GBP';   // £
+  if (s.indexOf('\u00A5') !== -1) return 'JPY?';  // ¥ 同时用于 JPY / CNY —— 歧义，待核
+  return null; // 无符号且无独立币种列：单一币种假设，归入 UNSPECIFIED
+}
+
+function currencyLabel(code) {
+  const map = {
+    'USD': '$', 'CAD': 'C$', 'AUD': 'A$', 'EUR': '\u20AC', 'GBP': '\u00A3',
+    'CNY': '\u00A5', 'JPY': '\u00A5', 'USD?': '$?', 'JPY?': '\u00A5?'
+  };
+  return map[code] || '';
+}
+
+// 2026-12-15 第三轮（小P）：币种诊断。detectCurrency 保持原样不改动（旧测试依赖其字符串返回）。
+// 本函数返回结构化诊断：
+//   code        最终用于汇总的币种代码（null / USD / EUR / 'USD?' / 'JPY?' ...）
+//   explicitRaw 币种列原始值；symbolCode 金额符号/代码推断结果
+//   source      'explicit' | 'symbol' | 'none'
+//   invalid     币种列有值但无效（XXX/ABC/123 等）→ 待核，不默认 USD
+//   conflict    有效币种列与金额里的「明确代码/无歧义符号」冲突（裸 $ / ¥ 不算证据）
+//   ambiguous   币种歧义（'USD?' / 'JPY?'）
+// 老陈拍板 A：币种列为空 → 走符号/单一币种默认，正常计算；只有「有值但无效」才待核。
+function analyzeCurrency(raw, explicitCode) {
+  const s = String(raw == null ? '' : raw);
+  const explicitRaw = String(explicitCode == null ? '' : explicitCode).trim();
+  const out = {
+    code: null, explicitRaw: explicitRaw, symbolCode: null, source: 'none',
+    invalid: false, conflict: false, ambiguous: false, warningReason: ''
+  };
+  const VALID = ['USD','CAD','AUD','EUR','GBP','JPY','CNY','CHF','SEK','NOK','DKK','NZD','INR','BRL','MXN'];
+  const explicitUpper = explicitRaw.toUpperCase();
+
+  // 1. 币种列有值：有效则用，无效则待核（不解析金额符号兜底，不默认 USD）
+  if (explicitRaw !== '') {
+    if (VALID.indexOf(explicitUpper) !== -1) {
+      out.explicitCode = explicitUpper;
+      out.code = explicitUpper;
+      out.source = 'explicit';
+    } else {
+      out.invalid = true;
+      out.warningReason = 'invalid currency code in currency column (' + explicitRaw + ') — verify manually';
+      return out;
+    }
+  }
+
+  // 2. 金额符号/代码推断（不传 explicitCode，只看金额串本身）
+  const sym = detectCurrency(s, '');
+  out.symbolCode = sym;
+
+  // 3. 冲突判定：仅「明确 ISO 代码 / 无歧义符号 € £」与有效币种列不同才算；裸 $ 与 ¥ 不算证据
+  if (out.explicitCode) {
+    const unambiguousSym = sym && sym !== 'USD?' && sym !== 'JPY?';
+    if (unambiguousSym && sym !== out.explicitCode) {
+      out.conflict = true;
+      out.warningReason = 'currency column says ' + out.explicitCode + ' but amount says ' + sym + ' — verify manually';
+    }
+  } else {
+    // 无有效币种列 → 用符号结果；歧义符号标待核
+    out.code = sym;
+    out.source = sym ? 'symbol' : 'none';
+    if (sym === 'USD?' || sym === 'JPY?') out.ambiguous = true;
+  }
+  return out;
 }
 
 // Pattern detection functions
@@ -915,10 +1240,20 @@ function isStorageTierIssue(service, usage, desc, cost) {
 function renderResults(analysis) {
   // 2026-11-09: no billing-derived fields leave the browser (see privacy.html)
   track('scan_complete');
-  document.getElementById('waste-total').textContent = '$' + analysis.totalWaste.toLocaleString('en-US', {minimumFractionDigits: 2});
-  document.getElementById('waste-yearly').textContent = "That's $" + analysis.yearlyWaste.toLocaleString('en-US', {minimumFractionDigits: 2}) + ' thrown away each year';
-  const ctaWaste = document.getElementById('cta-waste');
-  if (ctaWaste) ctaWaste.textContent = '$' + analysis.totalWaste.toLocaleString('en-US', {minimumFractionDigits: 2});
+  // 2026-12-15: 币种符号；混合币种时禁止显示跨币种相加的单一总数。
+  const cs = analysis.singleCurrency ? currencyLabel(analysis.singleCurrency) : '$';
+  const mixed = !!analysis.mixedCurrency;
+  if (mixed) {
+    document.getElementById('waste-total').textContent = 'See breakdown';
+    document.getElementById('waste-yearly').textContent = 'Multiple currencies detected — amounts are shown separately below.';
+    const ctaWasteMix = document.getElementById('cta-waste');
+    if (ctaWasteMix) ctaWasteMix.textContent = 'see breakdown';
+  } else {
+    document.getElementById('waste-total').textContent = cs + analysis.totalWaste.toLocaleString('en-US', {minimumFractionDigits: 2});
+    document.getElementById('waste-yearly').textContent = "That's " + cs + analysis.yearlyWaste.toLocaleString('en-US', {minimumFractionDigits: 2}) + ' thrown away each year';
+    const ctaWaste = document.getElementById('cta-waste');
+    if (ctaWaste) ctaWaste.textContent = cs + analysis.totalWaste.toLocaleString('en-US', {minimumFractionDigits: 2});
+  }
 
   // Summary cards
   const summaryCards = document.getElementById('summary-cards');
@@ -927,7 +1262,7 @@ function renderResults(analysis) {
       <div class="card-icon">&#9760;</div>
       <div class="card-info">
         <div class="card-title">Unattached Resources</div>
-        <div class="card-amount" style="color: var(--red)">$${analysis.zombieWaste.toFixed(2)}/mo</div>
+        <div class="card-amount" style="color: var(--red)">${mixed ? '—' : cs + analysis.zombieWaste.toFixed(2) + '/mo'}</div>
         <div class="card-count">${analysis.zombieCount} issues found</div>
       </div>
     </div>
@@ -935,7 +1270,7 @@ function renderResults(analysis) {
       <div class="card-icon">&#9881;</div>
       <div class="card-info">
         <div class="card-title">Over-Provisioned</div>
-        <div class="card-amount" style="color: var(--amber)">$${analysis.overprovWaste.toFixed(2)}/mo</div>
+        <div class="card-amount" style="color: var(--amber)">${mixed ? '—' : cs + analysis.overprovWaste.toFixed(2) + '/mo'}</div>
         <div class="card-count">${analysis.overprovCount} instances</div>
       </div>
     </div>
@@ -943,7 +1278,7 @@ function renderResults(analysis) {
       <div class="card-icon">&#128269;</div>
       <div class="card-info">
         <div class="card-title">Other Waste</div>
-        <div class="card-amount" style="color: var(--purple)">$${analysis.otherWaste.toFixed(2)}/mo</div>
+        <div class="card-amount" style="color: var(--purple)">${mixed ? '—' : cs + analysis.otherWaste.toFixed(2) + '/mo'}</div>
         <div class="card-count">${analysis.otherCount} items</div>
       </div>
     </div>
@@ -957,10 +1292,42 @@ function renderResults(analysis) {
     const n = analysis.skippedRows;
     notes.push(`${n} ${n === 1 ? 'row was' : 'rows were'} skipped: fewer columns than the header. Numbers above cover only what we could read.`);
   }
-  if (analysis.totalFindingCount > analysis.findings.length) {
-    notes.push(`Showing the top ${analysis.findings.length} of ${analysis.totalFindingCount} items. Totals and cards above cover all ${analysis.totalFindingCount}.`);
+  // P0-5: disclose exactly how each row was treated. Nothing is silently dropped.
+  if (analysis.rowStats) {
+    const rs = analysis.rowStats;
+    const total = rs.included + rs.refund + (rs.credit || 0) + rs.pending + rs.excluded;
+    notes.push(`Rows read: ${total} — ${rs.included} included, ${rs.refund} refunds (subtracted from spend), ${rs.credit || 0} account credits (subtracted, not cash refunds), ${rs.pending} marked "needs review", ${rs.excluded} excluded (empty or unrecognized amount).`);
+    if (rs.pending > 0) {
+      notes.push(`${rs.pending} row(s) were flagged "needs review" — shown below and NOT counted. The spend figure above excludes these rows, so it is not a complete net spend.`);
+    }
+    if (analysis.refundTotal && analysis.refundTotal !== 0) {
+      notes.push(`Refunds total ${cs}${Math.abs(analysis.refundTotal).toFixed(2)} and were subtracted from spend. These are cash refunds, not discounts or Savings Plan offsets.`);
+    }
+    if (analysis.rowDetails && analysis.rowDetails.some(d => /Savings Plan offset|AWS discount line item/i.test(d.reason || ''))) {
+      notes.push('Negative Savings Plan offsets and AWS discount line items keep their original sign in gross spend. They are not treated as cash refunds.');
+    }
+    if (analysis.creditTotal && analysis.creditTotal !== 0) {
+      notes.push(`Account credits total ${cs}${analysis.creditTotal.toFixed(2)} and were subtracted from spend. Credits are account credits, not cash refunds.`);
+    }
   }
-  if (notesEl) notesEl.innerHTML = notes.map(t => `<div class="note-row">${t}</div>`).join('');
+  // 2026-12-15 第三轮：无效/冲突币种行单独提示，不进任何币种汇总
+  if (analysis.currencyPendingCount > 0) {
+    notes.push(`${analysis.currencyPendingCount} row(s) had an invalid or conflicting currency and were left out of every currency total — shown below for review.`);
+  }
+  // 2026-12-15: 多币种分别汇总 / 混合拦截说明
+  if (mixed) {
+    notes.push('Multiple currencies detected. Amounts are NOT added together — no single total is shown. Review each currency below; mixed-currency files need manual verification.');
+    if (analysis.currencySummary) {
+      analysis.currencySummary.forEach(g => {
+        const label = g.currency === 'UNSPECIFIED' ? 'no currency symbol' : g.currency;
+        notes.push(`${label}: gross ${currencyLabel(g.currency) || ''}${g.gross.toFixed(2)}, refunds ${currencyLabel(g.currency) || ''}${g.refund.toFixed(2)}, credits ${currencyLabel(g.currency) || ''}${g.credit.toFixed(2)}, net ${currencyLabel(g.currency) || ''}${g.net.toFixed(2)}.`);
+      });
+    }
+  } else if (analysis.currencySummary && analysis.currencySummary.length === 1 && analysis.singleCurrency && analysis.singleCurrency !== 'USD') {
+    const g = analysis.currencySummary[0];
+    notes.push(`Currency detected: ${analysis.singleCurrency}. All amounts shown in ${currencyLabel(analysis.singleCurrency)}.`);
+  }
+  if (notesEl) notesEl.innerHTML = notes.map(t => `<div class="note-row">${escapeHtml(t)}</div>`).join('');
 
   if (analysis.findings.length === 0) {
     container.innerHTML = '<div style="text-align:center;padding:40px;color:var(--text-secondary);font-size:16px;line-height:1.6;">No cost items matched the checks in this file. This is not a verdict on your bill. A CSV cannot show how a resource is used, so check your bill and the AWS console before changing anything.</div>';
@@ -978,18 +1345,38 @@ function renderResults(analysis) {
             <div class="finding-desc">${f.description}</div>
             <div class="finding-desc" style="margin-top:4px;color:var(--green);">Suggestion: ${f.savingsTip}</div>
           </div>
-          <div class="finding-amount">$${f.wastedAmount.toFixed(2)}/mo</div>
+          <div class="finding-amount">${mixed ? (currencyLabel(f.currency) || '') : cs}${f.wastedAmount.toFixed(2)}/mo</div>
         </div>
       `;
     }).join('');
+  }
+
+  // P0-4: show every "needs review" row with its original value and reason.
+  // Never silently ignore an unsupported line item.
+  if (analysis.rowDetails) {
+    const pending = analysis.rowDetails.filter(d => d.category === 'pending');
+    if (pending.length > 0) {
+      const pendingHtml = pending.map(d => {
+        let diag = '';
+        if (d.currencyConflict) diag += ' · currency conflict';
+        if (d.explicitCurrency) diag += ' · currency column: ' + d.explicitCurrency;
+        if (d.symbolCurrency) diag += ' · amount mark: ' + d.symbolCurrency;
+        return `<div class="note-row"><strong>Needs review</strong> — ${escapeHtml(d.reason)}. Original amount: ${escapeHtml(String(d.raw))}${d.service ? ' · ' + escapeHtml(d.service) : ''}${diag ? ' ·' + escapeHtml(diag) : ''}. Not counted as new cost.</div>`;
+      }).join('');
+      const pendWrap = document.createElement('div');
+      pendWrap.style.marginTop = '16px';
+      pendWrap.innerHTML = '<div style="font-size:14px;font-weight:600;margin-bottom:8px;">Lines flagged for review (not supported automatically)</div>' + pendingHtml;
+      container.appendChild(pendWrap);
+    }
   }
 
   // Share card
   const shareCard = document.getElementById('share-card');
   shareCard.innerHTML = `
     <div class="share-logo">CloudSaver AI</div>
-    <div class="share-big">$${analysis.yearlyWaste.toLocaleString('en-US', {minimumFractionDigits: 0})}</div>
-    <div class="share-desc">I just found this much potential cloud savings per year. Check your bill — it's free.</div>
+    <div class="share-big">${mixed ? 'Mixed currencies' : cs + analysis.yearlyWaste.toLocaleString('en-US', {minimumFractionDigits: 0})}</div>
+    <div class="share-desc">${mixed ? 'Multiple currencies in this bill — amounts reviewed separately. Check your bill — it\'s free.' : 'I just found this much potential cloud savings per year. Check your bill — it\'s free.'}</div>
+    <div class="share-note" style="font-size:12px;opacity:0.7;margin-bottom:12px;">Estimate covers analyzable charges only. Some lines are flagged for review and are not included.</div>
     <div class="share-grid">
       <div class="share-grid-item"><div class="sg-num" style="color:#f87171">${analysis.zombieCount}</div><div class="sg-label">Unattached</div></div>
       <div class="share-grid-item"><div class="sg-num" style="color:#fbbf24">${analysis.overprovCount}</div><div class="sg-label">Over-provisioned</div></div>
