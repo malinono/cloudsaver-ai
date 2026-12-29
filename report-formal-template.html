@@ -70,7 +70,8 @@ HOW TO USE (this block never prints):
    "C:\Program Files\Google\Chrome\Application\chrome.exe" --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf="OUTPUT.pdf" "file:///.../report-formal-template.html"
 5. Fill the "Lines Flagged for Review" section from the analysis pendingByCurrency and rowDetails (category=pending). Keep original signs and original currency; never describe a negative pending amount as savings, a refund or a credit. State explicitly that classified spend is not a complete net spend.
 6. Mixed currency: never show a single unlabeled total in MONTHLY_SPEND, SUMMARY_PARAGRAPH or the findings table. Show each currency separately, with no cross-currency sum and no annualized projection.
-7. Delete this comment and any unfilled {{...}} before sending. An empty placeholder in a customer report is a defect.
+7. Cost basis: fill COST_FIELD_USED, COST_BASIS_USED, BILLING_PERIOD, LINE_ITEM_TYPE_COUNTS and COST_BASIS_CAVEATS from analyzeWaste().costDisclosure. Never describe a non-billed perspective as invoice-aligned.
+8. Delete this comment and any unfilled {{...}} before sending. An empty placeholder in a customer report is a defect.
 -->
 
 <div class="report">
@@ -133,6 +134,14 @@ HOW TO USE (this block never prints):
     <tr><th>Service</th><th>Line item type</th><th>Original amount</th><th>Reason</th></tr>
     {{PENDING_LINE_DETAILS}}
   </table>
+
+  <h2>Cost basis and classification</h2>
+  <p><strong>Primary cost field used:</strong> {{COST_FIELD_USED}}</p>
+  <p><strong>Cost perspective:</strong> {{COST_BASIS_USED}}</p>
+  <p><strong>Billing period:</strong> {{BILLING_PERIOD}}</p>
+  <p><strong>Line item types seen:</strong> {{LINE_ITEM_TYPE_COUNTS}}</p>
+  <p><strong>Adjustment rules:</strong> Refund and Credit rows are separated from gross spend and applied as disclosed reductions; Discount, Tax, RIFee, Savings Plan and amortized/effective cost rows keep their original sign in gross spend unless flagged for review; rows marked "needs review" are excluded from all totals. This report does not claim invoice-level reconciliation.</p>
+  <p><strong>Caveats:</strong> {{COST_BASIS_CAVEATS}}</p>
 
   <h2>How a real review works</h2>
   <p>

@@ -725,6 +725,16 @@ function parseCSVLine(line) {
 // Nothing is silently dropped — the original row and a reason are retained.
 // 2026-12-14
 function classifyRow(row, colMap) {
+  // 2026-12-29 P0-B: no single unambiguous primary cost column → every row is Pending,
+  // never silently total a blended or ambiguous column.
+  if (colMap && colMap.costPending) {
+    return {
+      category: 'pending', reasonCode: 'cost_basis_pending',
+      reason: colMap.costPendingReason || 'No unambiguous primary cost column — verify manually',
+      raw: '', amount: 0, currency: null, explicitCurrency: null, symbolCurrency: null,
+      currencyConflict: false, currencyIssue: false, warningReason: null
+    };
+  }
   const rawCost = row[colMap.cost] || row[colMap.cost2] || '';
   const raw = String(rawCost).trim();
   const combined = Object.values(row).join(' ').toLowerCase();
@@ -791,10 +801,13 @@ function classifyRow(row, colMap) {
   const hasLitColumn = !!colMap.lineItemType;
   const litRaw = hasLitColumn ? String(row[colMap.lineItemType] || '').trim() : '';
   const lit = litRaw.toLowerCase();
+  // 2026-12-29 P0-B: official CUR 2.0 enum = 14 values (table-dictionary-cur2-line-item.html).
+  // includes DiscountedUsage, Fee, and AWS's exact spelling FlateRateSubscription.
   const AWS_KNOWN_LINE_ITEM_TYPES = [
-    'credit', 'refund', 'discount', 'usage', 'tax', 'rifee',
-    'bundleddiscount', 'flatratesubscription', 'savingsplancoveredusage',
-    'savingsplannegation', 'savingsplanrecurringfee', 'savingsplanupfrontfee'
+    'credit', 'refund', 'discount', 'discountedusage', 'usage', 'tax', 'rifee', 'fee',
+    'bundleddiscount', 'flateratesubscription', 'flatratesubscription',
+    'savingsplancoveredusage', 'savingsplannegation', 'savingsplanrecurringfee',
+    'savingsplanupfrontfee'
   ];
   const litIsUnknown = !!lit && AWS_KNOWN_LINE_ITEM_TYPES.indexOf(lit) === -1;
   const svcNorm = String(service).trim().toLowerCase();
@@ -860,8 +873,43 @@ function classifyRow(row, colMap) {
 
 // ========== WASTE DETECTION ENGINE ==========
 function analyzeWaste(rows) {
-  // Map column names (AWS CUR has many aliases)
+  // Map column names (AWS CUR 2.0 / legacy CUR) strictly by official field names.
   const colMap = detectColumns(rows[0] || {});
+  const billingPeriod = colMap.billingPeriod && rows[0]
+    ? (String(rows[0][colMap.billingPeriod] || '').trim() || null) : null;
+
+  // 2026-12-29 P0-B: no unambiguous primary cost column → no totals at all.
+  if (colMap.costPending) {
+    const reason = colMap.costPendingReason || 'No unambiguous primary cost column — verify manually';
+    const pendingDetails = rows.map(() => ({
+      category: 'pending', reasonCode: 'cost_basis_pending', reason: reason,
+      raw: '', service: 'Unknown', amount: 0, lineItemType: null, billingEntity: null,
+      currency: null, explicitCurrency: null, symbolCurrency: null,
+      currencyConflict: false, warningReason: null
+    }));
+    return {
+      totalWaste: null, yearlyWaste: null,
+      zombieCount: 0, overprovCount: 0, otherCount: 0,
+      zombieWaste: null, overprovWaste: null, otherWaste: null,
+      findings: [], totalFindingCount: 0,
+      totalSpend: null, grossSpend: null, refundTotal: null, creditTotal: null,
+      currencySummary: [], currencyWaste: null, detectedCurrencies: [], singleCurrency: null,
+      mixedCurrency: false,
+      rowStats: { included: 0, refund: 0, credit: 0, pending: rows.length, excluded: 0 },
+      rowDetails: pendingDetails,
+      pendingByCurrency: rows.length ? [{ currency: 'UNSPECIFIED', count: rows.length, rawAmount: 0, reasons: [reason] }] : [],
+      pendingTotalCount: rows.length, hasPending: rows.length > 0, currencyPendingCount: 0,
+      costBasisPending: true, costBasis: colMap.costBasis, costView: null, costColumn: null,
+      costLabel: null, costSources: colMap.costSources, analysisCostCols: colMap.analysisCostCols,
+      costAmbiguousViews: colMap.costAmbiguousViews, billingPeriod: billingPeriod,
+      costDisclosure: {
+        costField: null, costBasis: colMap.costBasis, costView: null, costLabel: null,
+        billingPeriod: billingPeriod, lineItemTypeCounts: {},
+        adjustmentRules: 'No primary cost column chosen — no spend, refund or credit totals computed.',
+        caveats: [reason]
+      }
+    };
+  }
 
   const findings = [];
   const services = {};
@@ -1099,7 +1147,45 @@ function analyzeWaste(rows) {
     pendingByCurrency: pendingGroups,
     pendingTotalCount: rowStats.pending,
     hasPending: rowStats.pending > 0,
-    currencyPendingCount: currencyPendingCount
+    currencyPendingCount: currencyPendingCount,
+    // 2026-12-29 P0-B: cost-perspective disclosure tied to the ACTUAL column used for totals.
+    costBasisPending: false,
+    costBasis: colMap.costBasis,
+    costView: colMap.costView,
+    costColumn: colMap.cost || null,
+    costLabel: colMap.costLabel || null,
+    costSources: colMap.costSources,
+    analysisCostCols: colMap.analysisCostCols,
+    costAmbiguousViews: colMap.costAmbiguousViews,
+    billingPeriod: billingPeriod,
+    costDisclosure: {
+      costField: colMap.cost || null,
+      costBasis: colMap.costBasis,
+      costView: colMap.costView,
+      costLabel: colMap.costLabel || null,
+      billingPeriod: billingPeriod,
+      lineItemTypeCounts: (() => {
+        const counts = {};
+        for (const d of rowDetails) {
+          if (!d.lineItemType) continue;
+          counts[d.lineItemType] = (counts[d.lineItemType] || 0) + 1;
+        }
+        return counts;
+      })(),
+      adjustmentRules: 'Refund and Credit rows are separated from gross spend and applied as disclosed reductions; Discount, Tax, RIFee, Savings Plan and amortized/effective cost rows keep their original sign in gross spend unless flagged for review. Rows marked "needs review" are excluded from all totals. No invoice-level reconciliation is claimed.',
+      caveats: (() => {
+        const list = [];
+        if (colMap.costBasis !== 'billed_invoice_aligned') {
+          list.push('Primary cost basis is not proven equal to the AWS invoice amount; independent reconciliation has not been performed.');
+        }
+        if (mixedCurrency) list.push('Mixed currencies detected — no single cross-currency total is shown.');
+        if (rowStats.pending > 0) list.push(rowStats.pending + ' row(s) flagged for review and excluded from totals.');
+        if (colMap.analysisCostCols && colMap.analysisCostCols.length) {
+          list.push('Analysis-only cost columns detected and excluded from totals: ' + colMap.analysisCostCols.join(', ') + '.');
+        }
+        return list;
+      })()
+    }
   };
 }
 
@@ -1109,53 +1195,144 @@ function looksLikeCUR(firstRow) {
   return signals.some(n => keys.some(k => k.includes(n)));
 }
 
+// 2026-12-29 P0-B: strict CUR 2.0 / legacy CUR column mapping.
+// Official sources:
+// - table-dictionary-cur2-line-item.html (line_item_unblended_cost, line_item_blended_cost, line_item_net_unblended_cost, line_item_line_item_type, ...)
+// - table-dictionary-cur2-cost-analytics.html (cost_analytics_billed_cost = invoicing basis, period sum = invoice amount; cost_analytics_effective_cost = amortized, not on invoice)
+// Never use includes('cost') / includes('amount') — column order must not decide the money column.
+function canonicalColKey(header) {
+  return String(header || '').toLowerCase().trim().replace(/[\s_\-/]+/g, '');
+}
+
+const CUR2_COST_VIEWS = [
+  { view: 'billed', basis: 'billed_invoice_aligned',
+    label: 'Billed / invoice-aligned cost (cost_analytics_billed_cost; official: period sum equals invoice amount)',
+    aliases: ['costanalyticsbilledcost'] },
+  { view: 'unblended', basis: 'usage_unblended',
+    label: 'Usage / Unblended cost (line_item_unblended_cost; not independently reconciled to the invoice here)',
+    aliases: ['lineitemunblendedcost', 'unblendedcost'] },
+  { view: 'net_unblended', basis: 'net_unblended_after_discount',
+    label: 'Net Unblended cost (line_item_net_unblended_cost; after discounts, may differ from the invoice)',
+    aliases: ['lineitemnetunblendedcost', 'netunblendedcost'] },
+  { view: 'blended', basis: 'blended_allocation',
+    label: 'Blended cost (organization-allocated rate; never auto-selected as primary cost basis)',
+    aliases: ['lineitemblendedcost', 'blendedcost'] }
+];
+
+// Present for disclosure only — never eligible as the primary cost column.
+const CUR2_ANALYSIS_ONLY_COST_COLS = [
+  'costanalyticseffectivecost', 'reservationeffectivecost', 'reservationneteffectivecost',
+  'savingsplannetsavingsplaneffectivecost', 'lineitemnetamortizedcost',
+  'costanalyticspublicequivalentbilledcost', 'costanalyticspublicequivalenteffectivecost',
+  'costanalyticslistcost', 'costanalyticscontractedcost',
+  'publicondemandcost', 'listcost', 'contractedcost',
+  'lineitemusageamount', 'lineitemnormalizedusageamount'
+];
+
+const CUR2_COL_MATCHERS = {
+  lineItemType: ['lineitemlineitemtype', 'lineitemtype'],
+  billingEntity: ['billbillingentity', 'billingentity'],
+  currency: ['lineitemcurrencycode', 'currencycode', 'currency'],
+  service: ['lineitemproductcode', 'productproductname', 'productservice', 'service', 'productcode', 'productname'],
+  usage: ['lineitemusagetype', 'usagetype', 'usage'],
+  resource: ['lineitemresourceid', 'resourceid', 'resource'],
+  desc: ['lineitemlineitemdescription', 'lineitemdescription', 'itemdescription', 'description'],
+  billingPeriod: ['billbillingperiodstartdate', 'billingperiodstartdate']
+};
+
+function pickExactColumn(headers, canonicalByHeader, aliasList) {
+  for (const alias of aliasList) {
+    const hit = headers.find(h => canonicalByHeader[h] === alias);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function detectColumns(firstRow) {
-  const keys = Object.keys(firstRow).map(k => k.toLowerCase().trim());
+  const headers = Object.keys(firstRow || {});
+  const canonicalByHeader = {};
+  for (const h of headers) canonicalByHeader[h] = canonicalColKey(h);
+  const canonicalSet = new Set(headers.map(h => canonicalByHeader[h]));
   const cols = {};
 
-  for (const key of keys) {
-    const k = key;
-    if (k.includes('blendedcost') || k.includes('unblendedcost') || k.includes('amount') || k.includes('cost')) {
-      if (!cols.cost) cols.cost = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-      else if (!cols.cost2) cols.cost2 = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
+  // 1. Exact four-perspective cost column mapping. Same-view aliases = ambiguity, never pick by order.
+  const viewHits = {};
+  const costSources = {};
+  const ambiguousViews = [];
+  for (const v of CUR2_COST_VIEWS) {
+    const matchedAliases = v.aliases.filter(a => canonicalSet.has(a));
+    viewHits[v.view] = matchedAliases.length;
+    costSources[v.view] = matchedAliases.length === 1
+      ? headers.find(h => canonicalByHeader[h] === matchedAliases[0]) : null;
+    if (matchedAliases.length > 1) ambiguousViews.push(v.view);
+  }
+  const analysisCostCols = headers.filter(h => CUR2_ANALYSIS_ONLY_COST_COLS.indexOf(canonicalByHeader[h]) !== -1);
+  cols.costSources = costSources;
+  cols.analysisCostCols = analysisCostCols;
+  cols.billingPeriod = pickExactColumn(headers, canonicalByHeader, CUR2_COL_MATCHERS.billingPeriod);
+  cols.costView = null;
+  cols.costBasis = null;
+  cols.costLabel = null;
+  cols.costPending = false;
+  cols.costPendingReason = null;
+  cols.costAmbiguousViews = ambiguousViews;
+
+  // Any ambiguous primary view (billed / unblended / net_unblended) => Pending, do not fall through.
+  const primaryAmbiguous = ambiguousViews.some(v => v !== 'blended');
+  let chosen = null;
+  if (primaryAmbiguous) {
+    cols.costPending = true;
+    cols.costBasis = 'pending_ambiguous_cost_column';
+    cols.costPendingReason = 'Multiple aliases for the same cost perspective (' + ambiguousViews.join(', ') + ') — no automatic cost column chosen; verify manually';
+  } else {
+    for (const v of CUR2_COST_VIEWS) {
+      if (v.view === 'blended') continue;
+      if (viewHits[v.view] === 1) { chosen = { view: v.view, col: costSources[v.view], label: v.label, basis: v.basis }; break; }
     }
-    // 2026-12-15 第三轮：LineItemType 是 AWS CUR 明确的行性质列（Usage/Credit/Refund/Tax）。
-    // 必须从 service 匹配里排除，否则 LineItem/LineItemType 会被误当服务列。
-    if (k.includes('lineitemtype') || k === 'line_item_type' || k === 'lineitemtype') {
-      cols.lineItemType = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-      continue;
-    }
-    // 2026-12-28 最终修正：服务列只认 product/service 或 lineItem/ProductCode；
-    // 宽泛的 k.includes('lineitem') 会把 LineItem/BlendedCost 误当服务列。
-    if (k.includes('product') || k.includes('service') || k === 'lineitem/productcode' || k === 'line_item_product_code') {
-      if (!cols.service) cols.service = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-      else if (!cols.service2) cols.service2 = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-    }
-    if (k.includes('usage') || k.includes('usagetype')) {
-      if (!cols.usage) cols.usage = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-      else if (!cols.usage2) cols.usage2 = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-    }
-    if (k.includes('resource') || k.includes('resourceid')) {
-      if (!cols.resource) cols.resource = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-      else if (!cols.resource2) cols.resource2 = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-    }
-    if (k.includes('description') || k.includes('itemdescription')) {
-      if (!cols.desc) cols.desc = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-      else if (!cols.desc2) cols.desc2 = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-    }
-    // 2026-12-15 补充（小P第二轮）：独立币种列（AWS CUR 的 LineItem/CurrencyCode 等）
-    if (k.includes('currency')) {
-      if (!cols.currency) cols.currency = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
-    }
-    // 2026-12-28 最终修正（小P边界4）：BillingEntity（bill/BillingEntity、bill_billing_entity）
-    if (k === 'billingentity' || k === 'bill/billingentity' || k === 'bill_billing_entity' || k.endsWith('/billingentity')) {
-      cols.billingEntity = Object.keys(firstRow).find(h => h.toLowerCase().trim() === k);
+    if (chosen) {
+      cols.cost = chosen.col;
+      cols.costView = chosen.view;
+      cols.costBasis = chosen.basis;
+      cols.costLabel = chosen.label;
+    } else if (viewHits.blended === 1) {
+      // Blended-only: organization allocation, not invoice-aligned → refuse to total silently.
+      cols.cost = null;
+      cols.costPending = true;
+      cols.costBasis = 'pending_blended_only';
+      cols.costPendingReason = 'Only a blended cost column is present (organization-allocated, not invoice-aligned) — no automatic total; verify manually';
+    } else {
+      // Legacy simplified CSV compatibility ("Cost" / "Amount" columns only).
+      const simpleAliases = ['cost', 'amount'];
+      const simpleHits = simpleAliases.filter(a => canonicalSet.has(a));
+      if (simpleHits.length === 1) {
+        cols.cost = headers.find(h => canonicalByHeader[h] === simpleHits[0]);
+        cols.costView = 'legacy_simple';
+        cols.costBasis = 'legacy_simple_unknown';
+        cols.costLabel = 'Simplified CSV cost column (billing perspective unknown)';
+      } else if (simpleHits.length > 1) {
+        cols.costPending = true;
+        cols.costBasis = 'pending_ambiguous_cost_column';
+        cols.costPendingReason = 'Multiple simplified cost columns (Cost and Amount) — no automatic total; verify manually';
+      } else {
+        // Last-resort fallback kept for non-CUR files; upload gate rejects these before analysis.
+        cols.cost = headers[headers.length - 1] || 'cost';
+        cols.costView = 'legacy_fallback';
+        cols.costBasis = 'legacy_fallback_unknown';
+        cols.costLabel = 'Fallback column (billing perspective unknown)';
+      }
     }
   }
 
-  // Fallbacks
-  const allKeys = Object.keys(firstRow);
-  if (!cols.cost) cols.cost = allKeys[allKeys.length - 1] || 'cost';
+  // 2. Exact non-cost column mapping by priority — no broad includes().
+  cols.lineItemType = pickExactColumn(headers, canonicalByHeader, CUR2_COL_MATCHERS.lineItemType);
+  cols.billingEntity = pickExactColumn(headers, canonicalByHeader, CUR2_COL_MATCHERS.billingEntity);
+  cols.currency = pickExactColumn(headers, canonicalByHeader, CUR2_COL_MATCHERS.currency);
+  cols.service = pickExactColumn(headers, canonicalByHeader, CUR2_COL_MATCHERS.service);
+  cols.usage = pickExactColumn(headers, canonicalByHeader, CUR2_COL_MATCHERS.usage);
+  cols.resource = pickExactColumn(headers, canonicalByHeader, CUR2_COL_MATCHERS.resource);
+  cols.desc = pickExactColumn(headers, canonicalByHeader, CUR2_COL_MATCHERS.desc);
+
+  const allKeys = headers;
   if (!cols.service) cols.service = allKeys[0] || 'service';
   if (!cols.usage) cols.usage = allKeys[1] || 'usage';
   if (!cols.resource) cols.resource = allKeys[2] || 'resource';
@@ -1333,7 +1510,8 @@ function renderResults(analysis) {
   track('scan_complete');
   // 2026-12-15: 币种符号；混合币种时禁止显示跨币种相加的单一总数。
   const cs = analysis.singleCurrency ? currencyLabel(analysis.singleCurrency) : '$';
-  const mixed = !!analysis.mixedCurrency;
+  const noSpend = !!analysis.costBasisPending;
+  const mixed = !!analysis.mixedCurrency || noSpend;
   if (mixed) {
     document.getElementById('waste-total').textContent = 'See breakdown';
     document.getElementById('waste-yearly').textContent = 'Multiple currencies detected — amounts are shown separately below.';
@@ -1379,6 +1557,13 @@ function renderResults(analysis) {
   const container = document.getElementById('findings-container');
   const notesEl = document.getElementById('scan-notes');
   const notes = [];
+  // 2026-12-29 P0-B: disclose the exact cost perspective used for totals (or why none was computed).
+  if (noSpend) {
+    const firstCaveat = analysis.costDisclosure && analysis.costDisclosure.caveats && analysis.costDisclosure.caveats[0];
+    notes.push('Cost basis could not be determined: ' + (firstCaveat || 'no unambiguous primary cost column') + ' No spend or savings total was computed.');
+  } else if (analysis.costDisclosure) {
+    notes.push('Primary cost field used for totals: ' + (analysis.costDisclosure.costField || 'n/a') + ' (' + (analysis.costDisclosure.costBasis || 'unknown') + '). ' + (analysis.costDisclosure.caveats[0] || ''));
+  }
   if (analysis.skippedRows > 0) {
     const n = analysis.skippedRows;
     notes.push(`${n} ${n === 1 ? 'row was' : 'rows were'} skipped: fewer columns than the header. Numbers above cover only what we could read.`);
@@ -1473,8 +1658,8 @@ function renderResults(analysis) {
   const shareCard = document.getElementById('share-card');
   shareCard.innerHTML = `
     <div class="share-logo">CloudSaver AI</div>
-    <div class="share-big">${mixed ? 'Mixed currencies' : cs + analysis.yearlyWaste.toLocaleString('en-US', {minimumFractionDigits: 0})}</div>
-    <div class="share-desc">${mixed ? 'Multiple currencies in this bill — amounts reviewed separately. Check your bill — it\'s free.' : 'I just found this much potential cloud savings per year. Check your bill — it\'s free.'}</div>
+    <div class="share-big">${noSpend ? 'Cost basis needs review' : (mixed ? 'Mixed currencies' : cs + analysis.yearlyWaste.toLocaleString('en-US', {minimumFractionDigits: 0}))}</div>
+    <div class="share-desc">${noSpend ? 'The cost column could not be determined automatically — amounts are not totaled. Check your bill — it\'s free.' : (mixed ? 'Multiple currencies in this bill — amounts reviewed separately. Check your bill — it\'s free.' : 'I just found this much potential cloud savings per year. Check your bill — it\'s free.')}</div>
     <div class="share-note" style="font-size:12px;opacity:0.7;margin-bottom:12px;">Estimate covers analyzable charges only. Some lines are flagged for review and are not included.</div>
     <div class="share-grid">
       <div class="share-grid-item"><div class="sg-num" style="color:#f87171">${analysis.zombieCount}</div><div class="sg-label">Unattached</div></div>
